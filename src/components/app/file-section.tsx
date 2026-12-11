@@ -73,7 +73,7 @@ export async function FileSection({
           </p>
         ) : null}
         {meta.note_outcome === 'nothing_new' ? <p className="text-muted-foreground">Every page was already stored, so no note was made.</p> : null}
-        {failed && !reading ? (
+        {(failed || meta.status === 'failed') && !reading ? (
           <div className="pt-1">
             <RetryPagesButton documentId={doc.id} count={failed} />
           </div>

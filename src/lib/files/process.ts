@@ -2,7 +2,7 @@ import type { AiDeps } from '@/lib/ai/client';
 import { aiAllowed } from '@/lib/ai/switch';
 import { MAX_VISION_PDF_BYTES, PAGES_PER_CALL, PDF_TYPE, type UploadPurpose, isVisionImageType } from './constants';
 import { pdfPageCount, readPdf, sha256Hex, slicePdf } from './pdf';
-import { ensureOutline, indexPdfStep, indexesWithoutAi, type IndexProgress } from './index-pdf';
+import { ensureOutline, indexPdfStep, indexesWithoutAi, skipIndexPage, type IndexProgress } from './index-pdf';
 import type { OutlineEntry, OutlineSource } from './outline';
 import { RETRY_ALONE, aiOffReason, describePages, planPages, stitchPages, type KnownPage, type PageInput, type PageRow, type PlannedPage } from './plan';
 import { transcribePages, type Attachment } from './transcribe';
@@ -239,9 +239,71 @@ export async function fileStep(store: FileStore, ai: FileAi, documentId: string,
   return result;
 }
 
-/** Marks the page a failing job was reading, so the file can finish without it. */
-export async function failFirstPending(store: FileStore, documentId: string, reason: string): Promise<void> {
+
+/**
+ * Steps one file may take before its job gives up. A step reads at least one page or moves
+ * past it (three pages per Claude call, a group split once when an answer is short), so twice
+ * the page count is generous. A file whose pages were never counted gets the floor alone.
+ */
+export const MIN_FILE_STEPS = 20;
+
+export function maxFileSteps(pageCount: number | undefined): number {
+  return MIN_FILE_STEPS + 2 * Math.max(0, pageCount ?? 0);
+}
+
+/** Stops reading a file for good: its status says failed and why, and no step is queued. */
+export async function markFileFailed(store: FileStore, doc: FileDoc, reason: string): Promise<void> {
+  await store.updateMeta(doc, { ...doc.meta, status: 'failed', summary: reason, extract: null });
+}
+
+/** Marks the page a failing job was reading, so the file can finish without it. Returns false when no page was waiting. */
+export async function failFirstPending(store: FileStore, documentId: string, reason: string): Promise<boolean> {
   const rows = await store.pages(documentId);
   const first = rows.filter((r) => r.status === 'pending').sort((a, b) => a.page - b.page)[0];
-  if (first) await store.updatePage(first.id, { status: 'failed', reason });
+  if (!first) return false;
+  await store.updatePage(first.id, { status: 'failed', reason });
+  return true;
+}
+
+/**
+ * A file step that used up its tries. Books move past the page they were on; other files
+ * mark their first waiting page failed. Either way the next step can carry on ('next').
+ * When nothing could be marked, the next step would fail the same way (the file was never
+ * planned: its pages couldn't be read or saved), so the file is marked failed ('stopped').
+ */
+export async function afterLastTry(store: FileStore, documentId: string, userId: string, error: string): Promise<'next' | 'stopped' | 'missing'> {
+  const doc = await store.document(documentId, userId);
+  if (!doc) return 'missing';
+  const pageReason = `Could not read this page: ${error}`;
+  if (indexesWithoutAi(doc)) {
+    await skipIndexPage(store, doc, pageReason);
+    return 'next';
+  }
+  if (await failFirstPending(store, documentId, pageReason)) return 'next';
+  await markFileFailed(store, doc, `Could not read this file: ${error}`);
+  return 'stopped';
+}
+
+/** Wraps a store so one job step downloads the file at most once (a step can need it up to three times). */
+export function withDownloadCache(store: FileStore): FileStore {
+  const cache = new Map<string, Promise<Uint8Array>>();
+  return {
+    document: store.document.bind(store),
+    courses: store.courses.bind(store),
+    pages: store.pages.bind(store),
+    savePages: store.savePages.bind(store),
+    updatePage: store.updatePage.bind(store),
+    knownPages: store.knownPages.bind(store),
+    updateMeta: store.updateMeta.bind(store),
+    download(path) {
+      let hit = cache.get(path);
+      if (!hit) {
+        hit = store.download(path);
+        cache.set(path, hit);
+        hit.catch(() => cache.delete(path));
+      }
+      // Callers may hand the bytes to pdf.js, which can detach them: each gets its own copy.
+      return hit.then((b) => new Uint8Array(b));
+    },
+  };
 }

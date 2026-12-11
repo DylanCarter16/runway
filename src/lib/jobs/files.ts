@@ -2,8 +2,8 @@ import 'server-only';
 import { createHash } from 'node:crypto';
 import { createAdminClient } from '@/lib/db/admin';
 import { LIBRARY_BUCKET } from '@/lib/files/constants';
-import { indexesWithoutAi, skipIndexPage } from '@/lib/files/index-pdf';
-import { failFirstPending, fileStep, processFileStep, type FileAi, type FileDoc, type FileMeta, type FileStore, type FinishedFile, type StoredPage } from '@/lib/files/process';
+import { pgTextOrNull } from '@/lib/files/pg-text';
+import { afterLastTry, fileStep, markFileFailed, maxFileSteps, processFileStep, withDownloadCache, type FileAi, type FileDoc, type FileMeta, type FileStore, type FinishedFile, type StoredPage } from '@/lib/files/process';
 import type { KnownPage } from '@/lib/files/plan';
 import type { Json } from '@/lib/db/types';
 import { rebuildDocumentChunks, rebuildNoteChunks } from '@/lib/notes/store';
@@ -58,14 +58,25 @@ export function adminFileStore(admin: Admin): FileStore {
       if (!rows.length) return;
       for (let i = 0; i < rows.length; i += 500) {
         const { error } = await admin.from('document_pages').upsert(
-          rows.slice(i, i + 500).map((r) => ({ ...r, user_id: doc.user_id, document_id: doc.id })),
+          rows.slice(i, i + 500).map((r) => ({
+            ...r,
+            text: pgTextOrNull(r.text),
+            reason: pgTextOrNull(r.reason),
+            headings: pgTextOrNull(r.headings),
+            user_id: doc.user_id,
+            document_id: doc.id,
+          })),
           { onConflict: 'document_id,page' },
         );
         if (error) throw new Error(`Could not save the pages: ${error.message}`);
       }
     },
     async updatePage(id, patch) {
-      const { error } = await admin.from('document_pages').update(patch).eq('id', id);
+      const clean = { ...patch };
+      if ('text' in clean) clean.text = pgTextOrNull(clean.text);
+      if ('reason' in clean) clean.reason = pgTextOrNull(clean.reason);
+      if ('headings' in clean) clean.headings = pgTextOrNull(clean.headings);
+      const { error } = await admin.from('document_pages').update(clean).eq('id', id);
       if (error) throw new Error(`Could not update a page: ${error.message}`);
     },
     async knownPages(userId, courseId, exceptDocumentId) {
@@ -191,21 +202,28 @@ async function finishFile(admin: Admin, store: FileStore, doc: FileDoc, file: Fi
 const fileHandler: JobHandler = async (admin, job) => {
   const { documentId, step = 0 } = job.payload as { documentId?: string; step?: number };
   if (!documentId) throw new Error('Job has no documentId.');
-  const store = adminFileStore(admin);
-  const ai = await fileAi(admin, job.user_id);
+  // One download per step at most, however many times the step reads the file.
+  const store = withDownloadCache(adminFileStore(admin));
 
+  // A hard stop, so no bug can keep a file re-queueing itself (and re-downloading it) forever.
+  const current = await store.document(documentId, job.user_id);
+  if (!current) return;
+  const limit = maxFileSteps(current.meta.page_count);
+  if (step >= limit) {
+    await markFileFailed(store, current, `Runway stopped reading this file after ${limit} steps without finishing.`);
+    return;
+  }
+
+  const ai = await fileAi(admin, job.user_id);
   let result;
   try {
     result = await fileStep(store, ai, documentId, job.user_id);
   } catch (e) {
     if (job.attempts < job.max_attempts) throw e;
-    // Out of tries on one page: mark it and carry on with the rest of the file.
+    // Out of tries: move past the page it was on, or stop if there is no page to move past.
     const message = e instanceof Error ? e.message : String(e);
-    const reason = `Could not read this page: ${message.slice(0, 300)}`;
-    const failing = await store.document(documentId, job.user_id);
-    if (failing && indexesWithoutAi(failing)) await skipIndexPage(store, failing, reason);
-    else await failFirstPending(store, documentId, reason);
-    await enqueue(admin, fileJob(job.user_id, documentId, step + 1));
+    const outcome = await afterLastTry(store, documentId, job.user_id, message.slice(0, 300));
+    if (outcome === 'next') await enqueue(admin, fileJob(job.user_id, documentId, step + 1));
     return;
   }
 

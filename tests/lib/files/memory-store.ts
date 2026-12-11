@@ -1,6 +1,11 @@
 import type { KnownPage, PlannedPage } from '@/lib/files/plan';
 import type { CourseRow, FileDoc, FileMeta, FileStore, StoredPage } from '@/lib/files/process';
 
+/** Postgres (through Supabase's JSON) refuses NUL in text; the memory store does the same. */
+function assertStorable(...values: unknown[]) {
+  for (const v of values) if (typeof v === 'string' && v.includes('\u0000')) throw new Error('Could not save the pages: unsupported Unicode escape sequence');
+}
+
 /** FileStore in memory: files by storage path, pages by document. Counts downloads. */
 export class MemoryFileStore implements FileStore {
   docs = new Map<string, FileDoc>();
@@ -37,6 +42,7 @@ export class MemoryFileStore implements FileStore {
   }
 
   async savePages(doc: FileDoc, planned: PlannedPage[]) {
+    for (const p of planned) assertStorable(p.text, p.reason, p.headings);
     for (const p of planned) {
       const existing = [...this.rows.values()].find((r) => r.document_id === doc.id && r.page === p.page);
       const id = existing?.id ?? `page-${this.nextId++}`;
@@ -45,6 +51,7 @@ export class MemoryFileStore implements FileStore {
   }
 
   async updatePage(id: string, patch: Partial<StoredPage>) {
+    assertStorable(patch.text, patch.reason, patch.headings);
     const r = this.rows.get(id);
     if (r) this.rows.set(id, { ...r, ...patch });
   }

@@ -77,7 +77,7 @@ export function RetryPagesButton({ documentId, count }: { documentId: string; co
         })
       }
     >
-      {count === 1 ? 'Try the failed page again' : `Try the ${count} failed pages again`}
+      {count === 0 ? 'Try reading the file again' : count === 1 ? 'Try the failed page again' : `Try the ${count} failed pages again`}
     </Button>
   );
 }

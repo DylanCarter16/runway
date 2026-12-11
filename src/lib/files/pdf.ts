@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { PDFArray, PDFDict, PDFDocument, PDFName, PDFRawStream, PDFRef, PDFStream, type PDFObject } from 'pdf-lib';
 import { extractText, getDocumentProxy } from 'unpdf';
 import { MIN_TEXT_CHARS } from './constants';
+import { pgText } from './pg-text';
 
 // PDF reading for uploads: the text layer per page (unpdf), a fingerprint per page so a
 // re-exported running notebook skips pages already stored, and page ranges cut into their
@@ -84,7 +85,8 @@ export async function readPdf(bytes: Uint8Array): Promise<PdfInfo> {
   const pageCount = Math.max(totalPages, doc.getPageCount());
   const pages: PdfPage[] = [];
   for (let i = 0; i < pageCount; i++) {
-    const t = (text[i] ?? '').trim();
+    // Cleaned before the fingerprint, so a page's fingerprint matches the text that is stored.
+    const t = pgText(text[i] ?? '').trim();
     pages.push({ page: i + 1, text: t, fingerprint: pageFingerprint(doc, Math.min(i, doc.getPageCount() - 1), t) });
   }
   return { pageCount, pages };
