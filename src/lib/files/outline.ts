@@ -1,3 +1,5 @@
+import { pgText } from './pg-text';
+
 // A PDF's outline for the document viewer (PHASES.md Phase 10, Task 3), with no AI: the
 // PDF's own bookmarks when it has them, otherwise numbered headings ("4 The Processor",
 // "4.2 Logic Conventions", "Chapter 4 ...") found in its text layer by font size.
@@ -42,7 +44,7 @@ export function textPieces(items: unknown[]): TextPiece[] {
 
 /** A page's text the way unpdf's extractText builds it, so stored text matches Phase 9's. */
 export function pageText(pieces: TextPiece[]): string {
-  return pieces.map((p) => p.str + (p.hasEOL ? '\n' : '')).join('').trim();
+  return pgText(pieces.map((p) => p.str + (p.hasEOL ? '\n' : '')).join('')).trim();
 }
 
 interface Line {
